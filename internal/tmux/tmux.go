@@ -251,6 +251,13 @@ func (t *Tmux) run(args ...string) (string, error) {
 
 	err := cmd.Run()
 	if err != nil {
+		// cmux has-session returns exit code 1 with no stderr when session is missing.
+		// Map this to ErrSessionNotFound so callers get the expected sentinel error.
+		if UseCmux() && len(args) > 0 && args[0] == "has-session" {
+			if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+				return "", ErrSessionNotFound
+			}
+		}
 		return "", t.wrapError(err, stderr.String(), args)
 	}
 
