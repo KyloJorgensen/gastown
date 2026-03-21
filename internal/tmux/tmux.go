@@ -131,6 +131,15 @@ func UseCmux() bool {
 	return os.Getenv("GT_USE_CMUX") == "1"
 }
 
+// cmuxBinary returns the cmux binary name or path.
+// Honors GT_CMUX_PATH for dev/custom builds, defaults to "cmux".
+func cmuxBinary() string {
+	if p := os.Getenv("GT_CMUX_PATH"); p != "" {
+		return p
+	}
+	return "cmux"
+}
+
 // SocketDir returns the directory where tmux stores its socket files.
 // On macOS, tmux uses /tmp (not $TMPDIR which points to /var/folders/...),
 // so we must use /tmp directly rather than os.TempDir().
@@ -173,7 +182,7 @@ func BuildCommandContext(ctx context.Context, args ...string) *exec.Cmd {
 
 	binary := "tmux"
 	if UseCmux() {
-		binary = "cmux"
+		binary = cmuxBinary()
 		allArgs = append([]string{"__tmux-compat"}, allArgs...)
 	}
 	return exec.CommandContext(ctx, binary, allArgs...)
@@ -232,7 +241,7 @@ func (t *Tmux) run(args ...string) (string, error) {
 
 	binary := "tmux"
 	if UseCmux() {
-		binary = "cmux"
+		binary = cmuxBinary()
 		allArgs = append([]string{"__tmux-compat"}, allArgs...)
 	}
 	cmd := exec.Command(binary, allArgs...)
