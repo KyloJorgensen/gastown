@@ -124,6 +124,13 @@ func GetDefaultSocket() string {
 	return defaultSocket
 }
 
+// UseCmux reports whether cmux should be used as the session backend.
+// When GT_USE_CMUX=1, all tmux operations route through "cmux __tmux-compat"
+// instead of calling tmux directly.
+func UseCmux() bool {
+	return os.Getenv("GT_USE_CMUX") == "1"
+}
+
 // SocketDir returns the directory where tmux stores its socket files.
 // On macOS, tmux uses /tmp (not $TMPDIR which points to /var/folders/...),
 // so we must use /tmp directly rather than os.TempDir().
@@ -163,7 +170,13 @@ func BuildCommandContext(ctx context.Context, args ...string) *exec.Cmd {
 		allArgs = append(allArgs, "-L", sock)
 	}
 	allArgs = append(allArgs, args...)
-	return exec.CommandContext(ctx, "tmux", allArgs...)
+
+	binary := "tmux"
+	if UseCmux() {
+		binary = "cmux"
+		allArgs = append([]string{"__tmux-compat"}, allArgs...)
+	}
+	return exec.CommandContext(ctx, binary, allArgs...)
 }
 
 // Tmux wraps tmux operations.
@@ -206,6 +219,7 @@ func NewTmuxWithSocket(socket string) *Tmux {
 
 // run executes a tmux command and returns stdout.
 // All commands include -u flag for UTF-8 support regardless of locale settings.
+// When GT_USE_CMUX=1, routes through "cmux __tmux-compat" instead of tmux.
 // See: https://github.com/steveyegge/gastown/issues/1219
 func (t *Tmux) run(args ...string) (string, error) {
 	// Prepend global flags: -u (UTF-8 mode, PATCH-004) and optionally -L (socket).
@@ -215,7 +229,13 @@ func (t *Tmux) run(args ...string) (string, error) {
 		allArgs = append(allArgs, "-L", t.socketName)
 	}
 	allArgs = append(allArgs, args...)
-	cmd := exec.Command("tmux", allArgs...)
+
+	binary := "tmux"
+	if UseCmux() {
+		binary = "cmux"
+		allArgs = append([]string{"__tmux-compat"}, allArgs...)
+	}
+	cmd := exec.Command(binary, allArgs...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -2722,14 +2742,22 @@ func (t *Tmux) GetSessionInfo(name string) (*SessionInfo, error) {
 }
 
 // ApplyTheme sets the status bar style for a session.
+// No-op when using cmux backend (cmux has its own UI).
 func (t *Tmux) ApplyTheme(session string, theme Theme) error {
+	if UseCmux() {
+		return nil
+	}
 	_, err := t.run("set-option", "-t", session, "status-style", theme.Style())
 	return err
 }
 
 // ApplyWindowStyle sets or resets the window background (window-style).
 // If ws is nil, resets to terminal defaults. If non-nil, applies the colors.
+// No-op when using cmux backend (cmux has its own UI).
 func (t *Tmux) ApplyWindowStyle(session string, ws *WindowStyle) error {
+	if UseCmux() {
+		return nil
+	}
 	style := "bg=default,fg=default"
 	if ws != nil {
 		style = ws.Style()
@@ -2756,7 +2784,11 @@ var roleIcons = map[string]string{
 
 // SetStatusFormat configures the left side of the status bar.
 // Shows compact identity: icon + minimal context
+// No-op when using cmux backend (cmux has its own UI).
 func (t *Tmux) SetStatusFormat(session, rig, worker, role string) error {
+	if UseCmux() {
+		return nil
+	}
 	// Get icon for role (empty string if not found)
 	icon := roleIcons[role]
 
@@ -2782,7 +2814,11 @@ func (t *Tmux) SetStatusFormat(session, rig, worker, role string) error {
 
 // SetDynamicStatus configures the right side with dynamic content.
 // Uses a shell command that tmux calls periodically to get current status.
+// No-op when using cmux backend (cmux has its own UI).
 func (t *Tmux) SetDynamicStatus(session string) error {
+	if UseCmux() {
+		return nil
+	}
 	if err := validateSessionName(session); err != nil {
 		return err
 	}
@@ -2848,6 +2884,9 @@ func (t *Tmux) ConfigureGasTownSession(session string, theme Theme, rig, worker,
 // Respects the user's global mouse preference: if the global setting is "off",
 // mouse is not forced on for the session, so prefix+m toggles work correctly.
 func (t *Tmux) EnableMouseMode(session string) error {
+	if UseCmux() {
+		return nil
+	}
 	// Check global mouse setting — respect user toggle (prefix+m)
 	out, err := t.run("show-options", "-gv", "mouse")
 	if err == nil && strings.TrimSpace(out) == "off" {
@@ -2877,6 +2916,9 @@ func IsInsideTmux() bool {
 // MouseDown1StatusRight binding (if any) is preserved.
 // See: https://github.com/steveyegge/gastown/issues/1548
 func (t *Tmux) SetMailClickBinding(session string) error {
+	if UseCmux() {
+		return nil
+	}
 	// Skip if already configured — preserves user's original fallback from first call
 	if t.isGTBinding("root", "MouseDown1StatusRight") {
 		return nil
@@ -3125,6 +3167,9 @@ func sessionPrefixPattern() string {
 // reliably preserve the session context. tmux expands #{session_name} at binding
 // resolution time (when the key is pressed), giving us the correct session.
 func (t *Tmux) SetCycleBindings(session string) error {
+	if UseCmux() {
+		return nil
+	}
 	// Skip if already correctly configured:
 	// 1. Has --client for multi-client support
 	// 2. Has the current prefix pattern (not stale from before a gt rig add)
@@ -3177,6 +3222,9 @@ func (t *Tmux) SetCycleBindings(session string) error {
 // See: https://github.com/steveyegge/gastown/issues/13
 // See: https://github.com/steveyegge/gastown/issues/1548
 func (t *Tmux) SetFeedBinding(session string) error {
+	if UseCmux() {
+		return nil
+	}
 	// Skip if already configured — preserves user's original fallback from first call
 	if t.isGTBinding("prefix", "a") {
 		return nil
@@ -3203,6 +3251,9 @@ func (t *Tmux) SetFeedBinding(session string) error {
 // press is silently ignored.
 // See: https://github.com/steveyegge/gastown/issues/1548
 func (t *Tmux) SetAgentsBinding(session string) error {
+	if UseCmux() {
+		return nil
+	}
 	// Skip if already configured — preserves user's original fallback from first call
 	if t.isGTBinding("prefix", "g") {
 		return nil
@@ -3239,6 +3290,9 @@ func (t *Tmux) SetAgentsBinding(session string) error {
 //
 // Safe to call multiple times; skips if bindings already exist.
 func EnsureBindingsOnSocket(socket, townSocket string) error {
+	if UseCmux() {
+		return nil
+	}
 	t := NewTmuxWithSocket(socket)
 
 	// Build the command strings, optionally prefixed with GT_TOWN_SOCKET so

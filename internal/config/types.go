@@ -102,6 +102,11 @@ type TownSettings struct {
 	// These were previously hardcoded as Go constants throughout the codebase.
 	// All values are optional — omitted values use compiled-in defaults.
 	Operational *OperationalConfig `json:"operational,omitempty"`
+
+	// SessionBackend selects the terminal multiplexer backend.
+	// Values: "tmux" (default), "cmux".
+	// When set to "cmux", the daemon propagates GT_USE_CMUX=1 to all child processes.
+	SessionBackend string `json:"session_backend,omitempty"`
 }
 
 // NewTownSettings creates a new TownSettings with defaults.

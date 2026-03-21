@@ -316,6 +316,15 @@ func (d *Daemon) Run() error {
 	}
 	defer func() { _ = os.Remove(d.config.PidFile) }() // best-effort cleanup
 
+	// Propagate GT_USE_CMUX if session_backend is "cmux" in town settings.
+	// This ensures all child processes (and the tmux package) use cmux.
+	if ts, err := config.LoadOrCreateTownSettings(config.TownSettingsPath(d.config.TownRoot)); err == nil {
+		if ts.SessionBackend == "cmux" {
+			os.Setenv("GT_USE_CMUX", "1")
+			d.logger.Printf("Session backend: cmux (GT_USE_CMUX=1)")
+		}
+	}
+
 	// Update state
 	state := &State{
 		Running:   true,
