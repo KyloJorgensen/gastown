@@ -381,6 +381,21 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 		}
 	}
 
+	// When using cmux backend, propagate GT_USE_CMUX and prepend the current
+	// binary's directory to PATH so child processes resolve "gt" to the same
+	// binary that launched them (e.g., gt-dev instead of the production shim).
+	if os.Getenv("GT_USE_CMUX") == "1" {
+		env["GT_USE_CMUX"] = "1"
+		if exe, err := os.Executable(); err == nil {
+			binDir := filepath.Dir(exe)
+			env["PATH"] = binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+		}
+		// Propagate GT_CMUX_PATH if set
+		if p := os.Getenv("GT_CMUX_PATH"); p != "" {
+			env["GT_CMUX_PATH"] = p
+		}
+	}
+
 	return env
 }
 
