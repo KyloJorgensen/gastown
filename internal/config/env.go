@@ -381,18 +381,34 @@ func AgentEnv(cfg AgentEnvConfig) map[string]string {
 		}
 	}
 
-	// When using cmux backend, propagate GT_USE_CMUX and prepend the current
-	// binary's directory to PATH so child processes resolve "gt" to the same
-	// binary that launched them (e.g., gt-dev instead of the production shim).
+	// When using cmux backend, propagate GT_USE_CMUX and prepend a shim
+	// directory to PATH so child processes resolve "gt" to the same binary
+	// that launched them (e.g., gt-dev instead of the production shim).
+	// We create a .gt-shim/ directory next to the binary containing a "gt"
+	// symlink pointing to our actual executable, so exec.Command("gt", ...)
+	// calls throughout the codebase find the correct binary.
 	if os.Getenv("GT_USE_CMUX") == "1" {
 		env["GT_USE_CMUX"] = "1"
 		if exe, err := os.Executable(); err == nil {
 			binDir := filepath.Dir(exe)
-			env["PATH"] = binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+			shimDir := filepath.Join(binDir, ".gt-shim")
+			_ = os.MkdirAll(shimDir, 0755)
+			shimLink := filepath.Join(shimDir, "gt")
+			_ = os.Remove(shimLink)
+			if err := os.Symlink(exe, shimLink); err == nil {
+				env["PATH"] = shimDir + string(os.PathListSeparator) + os.Getenv("PATH")
+			} else {
+				// Fallback: prepend binary dir directly
+				env["PATH"] = binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+			}
 		}
 		// Propagate GT_CMUX_PATH if set
 		if p := os.Getenv("GT_CMUX_PATH"); p != "" {
 			env["GT_CMUX_PATH"] = p
+		}
+		// Propagate CMUX_SOCKET_PATH if set
+		if p := os.Getenv("CMUX_SOCKET_PATH"); p != "" {
+			env["CMUX_SOCKET_PATH"] = p
 		}
 	}
 
