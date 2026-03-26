@@ -913,6 +913,67 @@ func TestBuildBranchName_UserSanitization(t *testing.T) {
 	}
 }
 
+func TestExtractLinearID(t *testing.T) {
+	tests := []struct {
+		title string
+		want  string
+	}{
+		{"MOPS-1484: Fix Lightdash YAML merge conflicts", "MOPS-1484"},
+		{"DATA-123: Add new model", "DATA-123"},
+		{"WEB-42 - Update homepage", "WEB-42"},
+		{"CORE-2621: Integrate Snowflake data", "CORE-2621"},
+		{"Fix bug in auth handler", ""},
+		{"", ""},
+		{"Research Databricks implementation", ""},
+		{"MOPS-1484 Fix without separator", ""},
+		{"mops-1484: lowercase prefix", "mops-1484"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.title, func(t *testing.T) {
+			got := extractLinearID(tt.title)
+			if got != tt.want {
+				t.Errorf("extractLinearID(%q) = %q, want %q", tt.title, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildBranchName_LinearID(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	gitCmd := exec.Command("git", "init")
+	gitCmd.Dir = tmpDir
+	if err := gitCmd.Run(); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+	configCmd := exec.Command("git", "config", "user.name", "testuser")
+	configCmd.Dir = tmpDir
+	if err := configCmd.Run(); err != nil {
+		t.Fatalf("git config: %v", err)
+	}
+
+	// Without beads, {linear_id} falls back to {issue}
+	origDefault := rig.SystemDefaults["polecat_branch_template"]
+	rig.SystemDefaults["polecat_branch_template"] = "{user}/{linear_id}-{description}"
+	defer func() {
+		rig.SystemDefaults["polecat_branch_template"] = origDefault
+	}()
+
+	r := &rig.Rig{
+		Name: "test-rig",
+		Path: tmpDir,
+	}
+	g := git.NewGit(tmpDir)
+	m := NewManager(r, g, nil)
+
+	got := m.buildBranchName("alpha", "an-fjp")
+
+	// Without beads mock, {linear_id} falls back to {issue} (stripped prefix: "fjp")
+	if !strings.HasPrefix(got, "testuser/fjp-") {
+		t.Errorf("buildBranchName() = %q, want prefix %q ({linear_id} should fall back to {issue})", got, "testuser/fjp-")
+	}
+}
+
 func TestAddWithOptions_NoPrimeMDCreatedLocally(t *testing.T) {
 	// This test verifies that ProvisionPrimeMDForWorktree does NOT create
 	// a local .beads/PRIME.md in the worktree when there's no tracked one.

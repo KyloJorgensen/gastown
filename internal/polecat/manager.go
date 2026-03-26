@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -510,6 +511,20 @@ type AddOptions struct {
 // Add creates a new polecat as a git worktree from the repo base.
 // Uses the shared bare repo (.repo.git) if available, otherwise mayor/rig.
 // This is much faster than a full clone and shares objects with all worktrees.
+// linearIDPattern matches Linear-style issue IDs at the start of a bead title.
+// Examples: "MOPS-1484: Fix...", "DATA-123: Add...", "WEB-42 - Update..."
+var linearIDPattern = regexp.MustCompile(`^([A-Za-z]+-\d+)\s*[:\-–—]\s*`)
+
+// extractLinearID extracts a Linear issue ID from the beginning of a bead title.
+// Returns empty string if no Linear ID prefix is found.
+func extractLinearID(title string) string {
+	matches := linearIDPattern.FindStringSubmatch(title)
+	if len(matches) >= 2 {
+		return matches[1]
+	}
+	return ""
+}
+
 // buildBranchName creates a branch name using the configured template or default format.
 // Supported template variables:
 // - {user}: git config user.name
@@ -517,7 +532,8 @@ type AddOptions struct {
 // - {month}: current month (MM format)
 // - {name}: polecat name
 // - {issue}: issue ID (without prefix)
-// - {description}: sanitized issue title
+// - {linear_id}: Linear issue ID from bead title (e.g., "mops-1484"), falls back to {issue}
+// - {description}: sanitized issue title (Linear ID prefix stripped if present)
 // - {timestamp}: unique timestamp
 //
 // If no template is configured or template is empty, uses default format:
@@ -579,11 +595,22 @@ func (m *Manager) buildBranchName(name, issue string) string {
 		vars["{issue}"] = ""
 	}
 
-	// {description} - try to get from beads if issue is set
+	// {description} and {linear_id} - try to get from beads if issue is set
 	if issue != "" {
 		if issueData, err := m.beads.Show(issue); err == nil && issueData.Title != "" {
+			title := issueData.Title
+
+			// {linear_id} - extract Linear issue ID from title prefix (e.g., "MOPS-1484: ...")
+			if lid := extractLinearID(title); lid != "" {
+				vars["{linear_id}"] = strings.ToLower(lid)
+				// Strip Linear ID prefix from title to avoid duplication in {description}
+				title = linearIDPattern.ReplaceAllString(title, "")
+			} else {
+				vars["{linear_id}"] = vars["{issue}"]
+			}
+
 			// Sanitize title for branch name: lowercase, replace spaces/special chars with hyphens
-			desc := strings.ToLower(issueData.Title)
+			desc := strings.ToLower(title)
 			desc = strings.Map(func(r rune) rune {
 				if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 					return r
@@ -602,9 +629,11 @@ func (m *Manager) buildBranchName(name, issue string) string {
 			vars["{description}"] = desc
 		} else {
 			vars["{description}"] = ""
+			vars["{linear_id}"] = vars["{issue}"]
 		}
 	} else {
 		vars["{description}"] = ""
+		vars["{linear_id}"] = vars["{issue}"]
 	}
 
 	// Replace all variables in template
