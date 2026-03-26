@@ -870,6 +870,49 @@ func TestBuildBranchName(t *testing.T) {
 	}
 }
 
+// TestBuildBranchName_UserSanitization tests that {user} is sanitized for branch names.
+func TestBuildBranchName_UserSanitization(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Initialize a git repo
+	gitCmd := exec.Command("git", "init")
+	gitCmd.Dir = tmpDir
+	if err := gitCmd.Run(); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+
+	// Set git user.name with spaces and mixed case (like "Kylo Jorgensen")
+	configCmd := exec.Command("git", "config", "user.name", "Kylo Jorgensen")
+	configCmd.Dir = tmpDir
+	if err := configCmd.Run(); err != nil {
+		t.Fatalf("git config: %v", err)
+	}
+
+	origDefault := rig.SystemDefaults["polecat_branch_template"]
+	rig.SystemDefaults["polecat_branch_template"] = "{user}/{issue}-{description}"
+	defer func() {
+		rig.SystemDefaults["polecat_branch_template"] = origDefault
+	}()
+
+	r := &rig.Rig{
+		Name: "test-rig",
+		Path: tmpDir,
+	}
+	g := git.NewGit(tmpDir)
+	m := NewManager(r, g, nil)
+
+	got := m.buildBranchName("nux", "hq-ysd")
+
+	// {user} should be sanitized to "kylojorgensen" (lowercase, no spaces)
+	if !strings.HasPrefix(got, "kylojorgensen/") {
+		t.Errorf("buildBranchName() = %q, want prefix %q (user should be sanitized)", got, "kylojorgensen/")
+	}
+	// {issue} should strip prefix: "hq-ysd" -> "ysd"
+	if !strings.Contains(got, "/ysd-") {
+		t.Errorf("buildBranchName() = %q, should contain '/ysd-'", got)
+	}
+}
+
 func TestAddWithOptions_NoPrimeMDCreatedLocally(t *testing.T) {
 	// This test verifies that ProvisionPrimeMDForWorktree does NOT create
 	// a local .beads/PRIME.md in the worktree when there's no tracked one.

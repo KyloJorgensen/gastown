@@ -538,9 +538,20 @@ func (m *Manager) buildBranchName(name, issue string) string {
 	// Build template variables
 	vars := make(map[string]string)
 
-	// {user} - from git config user.name
+	// {user} - from git config user.name, sanitized for branch names
 	if userName, err := m.git.ConfigGet("user.name"); err == nil && userName != "" {
-		vars["{user}"] = userName
+		// Sanitize: lowercase, keep only alphanumeric chars (strip spaces, special chars)
+		sanitized := strings.ToLower(userName)
+		sanitized = strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				return r
+			}
+			return -1 // drop character
+		}, sanitized)
+		if sanitized == "" {
+			sanitized = "unknown"
+		}
+		vars["{user}"] = sanitized
 	} else {
 		vars["{user}"] = "unknown"
 	}
