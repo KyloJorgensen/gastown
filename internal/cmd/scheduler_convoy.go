@@ -17,6 +17,8 @@ type convoyScheduleOpts struct {
 	Force       bool
 	DryRun      bool
 	NoBoot      bool
+	NoMerge     bool // --no-merge: skip merge queue on completion (hq-4tvd)
+	ReviewOnly  bool // --review-only: assignee evaluates and reports back, no merge/commit/push
 }
 
 // runConvoyScheduleByID schedules all open tracked issues of a convoy.
@@ -127,6 +129,8 @@ func runConvoyScheduleByID(convoyID string, opts convoyScheduleOpts) error {
 			NoConvoy:    true, // Already tracked by this convoy
 			Force:       opts.Force,
 			HookRawBead: opts.HookRawBead,
+			NoMerge:     opts.NoMerge,
+			ReviewOnly:  opts.ReviewOnly,
 		})
 		if err != nil {
 			fmt.Printf("  %s %s: %v\n", style.Dim.Render("✗"), c.ID, err)
@@ -247,6 +251,8 @@ func runConvoySlingByID(convoyID string, opts convoyScheduleOpts) error {
 			HookRawBead:   opts.HookRawBead,
 			NoConvoy:      true, // Already tracked by this convoy
 			NoBoot:        opts.NoBoot,
+			NoMerge:       opts.NoMerge,
+			ReviewOnly:    opts.ReviewOnly,
 			CallerContext: "convoy-sling",
 			TownRoot:      townRoot,
 			BeadsDir:      filepath.Join(townRoot, ".beads"),

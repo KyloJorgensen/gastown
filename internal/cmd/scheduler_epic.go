@@ -21,6 +21,8 @@ type epicScheduleOpts struct {
 	Force       bool
 	DryRun      bool
 	NoBoot      bool
+	NoMerge     bool // --no-merge: skip merge queue on completion (hq-4tvd)
+	ReviewOnly  bool // --review-only: assignee evaluates and reports back, no merge/commit/push
 }
 
 // runEpicScheduleByID schedules all open children of an epic.
@@ -130,6 +132,8 @@ func runEpicScheduleByID(epicID string, opts epicScheduleOpts) error {
 			Force:       opts.Force,
 			HookRawBead: opts.HookRawBead,
 			NoConvoy:    true, // Epic is the organizing structure
+			NoMerge:     opts.NoMerge,
+			ReviewOnly:  opts.ReviewOnly,
 		})
 		if err != nil {
 			fmt.Printf("  %s %s: %v\n", style.Dim.Render("✗"), c.ID, err)
@@ -249,6 +253,8 @@ func runEpicSlingByID(epicID string, opts epicScheduleOpts) error {
 			HookRawBead:   opts.HookRawBead,
 			NoConvoy:      true, // Epic is the organizing structure
 			NoBoot:        opts.NoBoot,
+			NoMerge:       opts.NoMerge,
+			ReviewOnly:    opts.ReviewOnly,
 			CallerContext: "epic-sling",
 			TownRoot:      townRoot,
 			BeadsDir:      filepath.Join(townRoot, ".beads"),
