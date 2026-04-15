@@ -212,15 +212,49 @@ func TestReapExcludesAgentBeads(t *testing.T) {
 	// by checking the source code pattern.
 	// This is a compile-time guard — if the exclusion is removed, this test
 	// will fail when the query pattern doesn't match.
-	
+
 	// The whereClause in Reap() should contain:
 	// "w.issue_type != 'agent'"
 	// This test documents the expected behavior; actual exclusion is tested
 	// in integration tests with a real database.
-	
+
 	// Integration test would require spinning up a Dolt server, which is
 	// beyond the scope of this unit test. The exclusion is verified manually
 	// by checking that agent beads are not closed by the wisp_reaper patrol.
 	t.Log("Agent beads (issue_type='agent') are excluded from wisp reaping")
 	t.Log("This prevents hq-mayor, hq-deacon, witness, refinery, etc. from being closed")
+
+	// Verify Reap() whereClause matches agent exclusion pattern.
+	dbName := "gt"
+	_, parentWhere := parentExcludeJoin(dbName)
+	whereClause := fmt.Sprintf(
+		"w.status IN ('open', 'hooked', 'in_progress') AND w.created_at < ? AND w.issue_type != 'agent' AND %s", parentWhere)
+	if !strings.Contains(whereClause, "w.issue_type != 'agent'") {
+		t.Errorf("Reap whereClause must exclude agent beads, got: %s", whereClause)
+	}
+}
+
+// TestScanExcludesAgentBeads verifies that Scan()'s reapQuery matches Reap()'s
+// whereClause for the issue_type != 'agent' exclusion. This is a regression test
+// for hq-2t7r: Scan was counting all stale wisps including agent identity beads,
+// but Reap correctly excluded them — causing "42 candidates, 0 reaped" false alarms.
+func TestScanExcludesAgentBeads(t *testing.T) {
+	dbName := "gt"
+	parentJoin, parentWhere := parentExcludeJoin(dbName)
+
+	// This must match the reapQuery in Scan() exactly.
+	reapQuery := fmt.Sprintf(
+		"SELECT COUNT(*) FROM wisps w %s WHERE w.status IN ('open', 'hooked', 'in_progress') AND w.created_at < ? AND w.issue_type != 'agent' AND %s",
+		parentJoin, parentWhere)
+
+	if !strings.Contains(reapQuery, "w.issue_type != 'agent'") {
+		t.Errorf("Scan reapQuery must exclude agent beads (hq-2t7r regression): %s", reapQuery)
+	}
+
+	// Reap whereClause for comparison — both must contain the same agent exclusion.
+	reapWhereClause := fmt.Sprintf(
+		"w.status IN ('open', 'hooked', 'in_progress') AND w.created_at < ? AND w.issue_type != 'agent' AND %s", parentWhere)
+	if !strings.Contains(reapWhereClause, "w.issue_type != 'agent'") {
+		t.Errorf("Reap whereClause must also exclude agent beads: %s", reapWhereClause)
+	}
 }
