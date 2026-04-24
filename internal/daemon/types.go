@@ -15,8 +15,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/atomicfile"
 	"github.com/steveyegge/gastown/internal/constants"
-	"github.com/steveyegge/gastown/internal/util"
 )
 
 // Config holds daemon configuration.
@@ -95,7 +95,7 @@ func SaveState(townRoot string, state *State) error {
 		return err
 	}
 
-	return util.AtomicWriteJSON(stateFile, state)
+	return atomicfile.WriteJSON(stateFile, state)
 }
 
 // PatrolConfig holds configuration for a single patrol.
@@ -129,6 +129,7 @@ type PatrolsConfig struct {
 	CheckpointDog          *CheckpointDogConfig           `json:"checkpoint_dog,omitempty"`
 	ScheduledMaintenance   *ScheduledMaintenanceConfig    `json:"scheduled_maintenance,omitempty"`
 	MainBranchTest         *MainBranchTestConfig          `json:"main_branch_test,omitempty"`
+	QuotaDog               *QuotaDogConfig                `json:"quota_dog,omitempty"`
 	RestartTracker         *RestartTrackerConfig          `json:"restart_tracker,omitempty"`
 }
 
@@ -237,7 +238,7 @@ func SavePatrolConfig(townRoot string, config *DaemonPatrolConfig) error {
 		return err
 	}
 
-	return util.AtomicWriteJSON(configFile, config)
+	return atomicfile.WriteJSON(configFile, config)
 }
 
 // IsPatrolEnabled checks if a patrol is enabled in the config.
@@ -300,6 +301,12 @@ func IsPatrolEnabled(config *DaemonPatrolConfig, patrol string) bool {
 			return false
 		}
 		return config.Patrols.MainBranchTest.Enabled
+	}
+	if patrol == "quota_dog" {
+		if config == nil || config.Patrols == nil || config.Patrols.QuotaDog == nil {
+			return false
+		}
+		return config.Patrols.QuotaDog.Enabled
 	}
 
 	if config == nil || config.Patrols == nil {

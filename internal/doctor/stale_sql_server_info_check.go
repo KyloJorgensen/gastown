@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,31 +36,52 @@ func NewStaleSQLServerInfoCheck() *StaleSQLServerInfoCheck {
 func (c *StaleSQLServerInfoCheck) Run(ctx *CheckContext) *CheckResult {
 	c.staleFiles = nil
 
-	// Find all sql-server.info files under the town root
+	// Find sql-server.info files in known .beads/dolt/.dolt/ locations.
+	// Avoids filepath.Walk over the entire town root, which is extremely slow
+	// on Docker bind mounts (macOS VirtioFS).
 	var details []string
-	_ = filepath.Walk(ctx.TownRoot, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		// Skip .git directories and node_modules
-		if info.IsDir() && (info.Name() == ".git" || info.Name() == "node_modules") {
-			return filepath.SkipDir
-		}
-		if info.Name() != "sql-server.info" {
-			return nil
-		}
-		// Only care about files inside .dolt directories
-		if !strings.Contains(path, ".dolt") {
-			return nil
-		}
 
+	locations := []string{
+		filepath.Join(ctx.TownRoot, ".beads", "dolt", ".dolt", "sql-server.info"),
+	}
+
+	// Collect rig names from rigs.json and top-level directories.
+	rigNames := make(map[string]struct{})
+	rigsConfig := filepath.Join(ctx.TownRoot, "mayor", "rigs.json")
+	if data, err := os.ReadFile(rigsConfig); err == nil {
+		var rigs struct {
+			Rigs map[string]struct{} `json:"rigs"`
+		}
+		if json.Unmarshal(data, &rigs) == nil {
+			for name := range rigs.Rigs {
+				rigNames[name] = struct{}{}
+			}
+		}
+	}
+	// Also scan top-level directories as fallback (handles rigs not yet in rigs.json).
+	if entries, err := os.ReadDir(ctx.TownRoot); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				rigNames[e.Name()] = struct{}{}
+			}
+		}
+	}
+	for rigName := range rigNames {
+		locations = append(locations,
+			filepath.Join(ctx.TownRoot, rigName, ".beads", "dolt", ".dolt", "sql-server.info"),
+		)
+	}
+
+	for _, path := range locations {
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
 		if c.isStale(path) {
 			c.staleFiles = append(c.staleFiles, path)
 			relPath, _ := filepath.Rel(ctx.TownRoot, path)
 			details = append(details, fmt.Sprintf("Stale sql-server.info: %s", relPath))
 		}
-		return nil
-	})
+	}
 
 	if len(c.staleFiles) == 0 {
 		return &CheckResult{
@@ -74,17 +96,19 @@ func (c *StaleSQLServerInfoCheck) Run(ctx *CheckContext) *CheckResult {
 		Status:  StatusWarning,
 		Message: fmt.Sprintf("%d stale sql-server.info file(s) from dead Dolt servers", len(c.staleFiles)),
 		Details: details,
-		FixHint: "Run 'gt doctor --fix' to remove stale sql-server.info files",
+		FixHint: "Restart the Dolt server to clear stale sql-server.info files (Dolt writes and cleans these itself)",
 	}
 }
 
-// Fix removes all detected stale sql-server.info files.
+// Fix is a no-op. sql-server.info is a Dolt-internal file written and managed
+// by Dolt itself (see dolt/commands/sqlserver/creds.go). Restarting the Dolt
+// server will create a fresh one.
+//
+// WARNING: DO NOT remove, delete, or modify files inside Dolt's .dolt/
+// directory — including noms/LOCK files. These are Dolt-internal files.
+// Removing them WILL cause unrecoverable data corruption and data loss.
+// Dolt manages these files itself; external interference is never safe.
 func (c *StaleSQLServerInfoCheck) Fix(ctx *CheckContext) error {
-	for _, path := range c.staleFiles {
-		if err := os.Remove(path); err != nil {
-			return fmt.Errorf("could not remove stale sql-server.info %s: %w", path, err)
-		}
-	}
 	return nil
 }
 

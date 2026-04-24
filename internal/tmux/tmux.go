@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,16 +71,27 @@ func validateCommandBinary(command string) error {
 		return nil
 	}
 
-	// Skip past "exec" and "env" prefixes, and KEY=VAL assignments.
+	// Skip past "exec" and "env" prefixes, KEY=VAL assignments,
+	// and PowerShell $env: assignments and call operator (&).
 	i := 0
 	for i < len(fields) {
 		f := fields[i]
-		if f == "exec" || f == "env" {
+		if f == "exec" || f == "env" || f == "&" {
 			i++
 			continue
 		}
+		// POSIX: KEY=VAL
 		if strings.Contains(f, "=") && !strings.HasPrefix(f, "/") && !strings.HasPrefix(f, "-") {
 			i++
+			continue
+		}
+		// PowerShell: $env:KEY='val'; (may span multiple fields if value has spaces)
+		if strings.HasPrefix(f, "$env:") {
+			i++
+			// Skip continuation fields until we see a semicolon-terminated one
+			for i < len(fields) && !strings.HasSuffix(fields[i-1], ";") {
+				i++
+			}
 			continue
 		}
 		break
@@ -162,7 +174,9 @@ func BuildCommandContext(ctx context.Context, args ...string) *exec.Cmd {
 		allArgs = append(allArgs, "-L", sock)
 	}
 	allArgs = append(allArgs, args...)
-	return exec.CommandContext(ctx, "tmux", allArgs...)
+	cmd := exec.CommandContext(ctx, "tmux", allArgs...)
+	hideConsoleWindow(cmd)
+	return cmd
 }
 
 // Tmux wraps tmux operations.
@@ -215,6 +229,7 @@ func (t *Tmux) run(args ...string) (string, error) {
 	}
 	allArgs = append(allArgs, args...)
 	cmd := exec.Command("tmux", allArgs...)
+	hideConsoleWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -322,15 +337,24 @@ func (t *Tmux) NewSessionWithCommand(name, workDir, command string) error {
 	// Enable remain-on-exit BEFORE command runs so we can inspect exit status
 	_, _ = t.run("set-option", "-t", name, "remain-on-exit", "on")
 
-	// Replace the initial shell with the actual command
-	respawnArgs := []string{"respawn-pane", "-k", "-t", name}
-	if workDir != "" {
-		respawnArgs = append(respawnArgs, "-c", workDir)
-	}
-	respawnArgs = append(respawnArgs, command)
-	if _, err := t.run(respawnArgs...); err != nil {
-		_ = t.KillSession(name)
-		return fmt.Errorf("failed to start command in session %q: %w", name, err)
+	// Replace the initial shell with the actual command.
+	// On Windows (psmux), respawn-pane doesn't support passing a command
+	// argument, so we use send-keys to type the command into the shell.
+	if runtime.GOOS == "windows" {
+		if _, err := t.run("send-keys", "-t", name, command, "Enter"); err != nil {
+			_ = t.KillSession(name)
+			return fmt.Errorf("failed to send command in session %q: %w", name, err)
+		}
+	} else {
+		respawnArgs := []string{"respawn-pane", "-k", "-t", name}
+		if workDir != "" {
+			respawnArgs = append(respawnArgs, "-c", workDir)
+		}
+		respawnArgs = append(respawnArgs, command)
+		if _, err := t.run(respawnArgs...); err != nil {
+			_ = t.KillSession(name)
+			return fmt.Errorf("failed to start command in session %q: %w", name, err)
+		}
 	}
 
 	return t.checkSessionAfterCreate(name, command)
@@ -395,15 +419,22 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 	// Enable remain-on-exit BEFORE command runs so we can inspect exit status
 	_, _ = t.run("set-option", "-t", name, "remain-on-exit", "on")
 
-	// Replace the initial shell with the actual command
-	respawnArgs := []string{"respawn-pane", "-k", "-t", name}
-	if workDir != "" {
-		respawnArgs = append(respawnArgs, "-c", workDir)
-	}
-	respawnArgs = append(respawnArgs, command)
-	if _, err := t.run(respawnArgs...); err != nil {
-		_ = t.KillSession(name)
-		return fmt.Errorf("failed to start command in session %q: %w", name, err)
+	// Replace the initial shell with the actual command.
+	if runtime.GOOS == "windows" {
+		if _, err := t.run("send-keys", "-t", name, command, "Enter"); err != nil {
+			_ = t.KillSession(name)
+			return fmt.Errorf("failed to send command in session %q: %w", name, err)
+		}
+	} else {
+		respawnArgs := []string{"respawn-pane", "-k", "-t", name}
+		if workDir != "" {
+			respawnArgs = append(respawnArgs, "-c", workDir)
+		}
+		respawnArgs = append(respawnArgs, command)
+		if _, err := t.run(respawnArgs...); err != nil {
+			_ = t.KillSession(name)
+			return fmt.Errorf("failed to start command in session %q: %w", name, err)
+		}
 	}
 
 	return t.checkSessionAfterCreate(name, command)
@@ -960,6 +991,7 @@ func (t *Tmux) SetExitEmpty(on bool) error {
 // IsAvailable checks if tmux is installed and can be invoked.
 func (t *Tmux) IsAvailable() bool {
 	cmd := exec.Command("tmux", "-V")
+	hideConsoleWindow(cmd)
 	return cmd.Run() == nil
 }
 
@@ -967,9 +999,21 @@ func (t *Tmux) IsAvailable() bool {
 // Uses "=" prefix for exact matching, preventing prefix matches
 // (e.g., "gt-deacon-boot" won't match when checking for "gt-deacon").
 func (t *Tmux) HasSession(name string) (bool, error) {
-	_, err := t.run("has-session", "-t", "="+name)
+	// psmux (Windows tmux alternative) doesn't support the "=" exact-match
+	// prefix for session targets. Use the bare name on Windows.
+	target := "=" + name
+	if runtime.GOOS == "windows" {
+		target = name
+	}
+	_, err := t.run("has-session", "-t", target)
 	if err != nil {
 		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
+			return false, nil
+		}
+		// psmux (Windows) returns exit code 1 with empty stderr, bypassing
+		// wrapError's string matching. Fall back to treating any error as
+		// "not found" on Windows only.
+		if runtime.GOOS == "windows" {
 			return false, nil
 		}
 		return false, err
@@ -991,7 +1035,20 @@ func (t *Tmux) ListSessions() ([]string, error) {
 		return nil, nil
 	}
 
-	return strings.Split(out, "\n"), nil
+	var sessions []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// psmux ignores -F format and returns "name: N windows (created ...)"
+		// Extract just the session name before the colon.
+		if idx := strings.Index(line, ": "); idx > 0 {
+			line = line[:idx]
+		}
+		sessions = append(sessions, line)
+	}
+	return sessions, nil
 }
 
 // SessionSet provides O(1) session existence checks by caching session names.
@@ -1215,7 +1272,6 @@ func nudgeFlockPath(townRoot, session string) string {
 	return filepath.Join(townRoot, constants.DirRuntime, "nudge_queue", safe, ".lock")
 }
 
-
 // IsSessionAttached returns true if the session has any clients attached.
 func (t *Tmux) IsSessionAttached(target string) bool {
 	attached, err := t.run("display-message", "-t", target, "-p", "#{session_attached}")
@@ -1376,9 +1432,9 @@ func (t *Tmux) dismissRewindMode(target string) {
 // Falls back to best-effort (no verification) if pane capture fails.
 func (t *Tmux) sendEnterVerified(target string) error {
 	const (
-		maxRetries       = 3
-		initialBackoff   = 500 * time.Millisecond
-		verifyLines      = 5 // capture last N lines for comparison
+		maxRetries     = 3
+		initialBackoff = 500 * time.Millisecond
+		verifyLines    = 5 // capture last N lines for comparison
 	)
 
 	// Snapshot pane content before Enter so we can detect processing.
@@ -1562,6 +1618,25 @@ type NudgeOpts struct {
 	TownRoot string
 }
 
+// canonicalPaneTarget converts a pane identifier like "%23" into a tmux target
+// that send-keys can resolve reliably. Bare pane IDs work for display-message,
+// but for send-keys we prefer an explicit session:window.pane target.
+func (t *Tmux) canonicalPaneTarget(session, pane string) string {
+	if pane == "" {
+		return session
+	}
+
+	out, err := t.run("display-message", "-t", pane, "-p", "#{session_name}:#{window_index}.#{pane_index}")
+	if err == nil {
+		target := strings.TrimSpace(out)
+		if target != "" {
+			return target
+		}
+	}
+
+	return pane
+}
+
 // NudgeSessionWithOpts is like NudgeSession but accepts delivery options.
 // See NudgeOpts for available options.
 func (t *Tmux) NudgeSessionWithOpts(session, message string, opts NudgeOpts) error {
@@ -1589,7 +1664,7 @@ func (t *Tmux) NudgeSessionWithOpts(session, message string, opts NudgeOpts) err
 	// running the agent rather than sending to the focused pane.
 	target := session
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
-		target = agentPane
+		target = t.canonicalPaneTarget(session, agentPane)
 	}
 
 	// 0. Pre-delivery: dismiss Rewind menu if the session is stuck in it.
@@ -1619,6 +1694,16 @@ func (t *Tmux) NudgeSessionWithOpts(session, message string, opts NudgeOpts) err
 	// 4. Adaptive post-text delay: scales with message length to give tmux
 	// enough time to process all chunks under load. (GH#gt-0b5)
 	time.Sleep(adaptiveTextDelay(len(sanitized)))
+
+	if !opts.SkipEscape {
+		// Auto-skip Escape for Copilot CLI sessions. Escape cancels in-flight
+		// generation in Copilot CLI (like Gemini), leaving the nudge text
+		// stranded in the input field without Enter being processed. (hq-isz)
+		agentType, _ := t.GetEnvironment(session, "GT_AGENT")
+		if agentType == "copilot" {
+			opts.SkipEscape = true
+		}
+	}
 
 	if !opts.SkipEscape {
 		// 5. Send Escape to exit vim INSERT mode if enabled (harmless in normal mode)
@@ -1957,7 +2042,7 @@ func (t *Tmux) findAgentPaneByScan(session string) (string, error) {
 		paneCmd := parts[1]
 		panePID := parts[2]
 
-		if matchesPaneRuntime(paneCmd, panePID, processNames) {
+		if t.matchesPaneRuntime(session, paneCmd, panePID, processNames) {
 			return paneID, nil
 		}
 	}
@@ -2134,10 +2219,22 @@ func processMatchesNames(pid string, names []string) bool {
 
 // hasDescendantWithNames checks if a process has any descendant (child, grandchild, etc.)
 // matching any of the given names. Recursively traverses the process tree up to maxDepth.
-// Used when the pane command is a shell (bash, zsh) that launched an agent.
+// Used when the pane command is a shell (bash, zsh, pwsh) that launched an agent.
 func hasDescendantWithNames(pid string, names []string, depth int) bool {
 	const maxDepth = 10 // Prevent infinite loops in case of circular references
 	if len(names) == 0 || depth > maxDepth {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return hasDescendantWithNamesWindows(pid, names, depth)
+	}
+	return hasDescendantWithNamesPosix(pid, names, depth)
+}
+
+// hasDescendantWithNamesPosix uses pgrep to find child processes on Unix systems.
+func hasDescendantWithNamesPosix(pid string, names []string, depth int) bool {
+	const maxDepth = 10
+	if depth > maxDepth {
 		return false
 	}
 	// Use pgrep to find child processes
@@ -2247,6 +2344,56 @@ func (t *Tmux) SelectWindow(session string, index int) error {
 	return err
 }
 
+// ResolveCurrentSession returns the session name for the tmux pane that is an
+// ancestor of the calling process. Works even when $TMUX and $TMUX_PANE are
+// not in the process environment (e.g., Claude Code hook subprocesses).
+//
+// Walks up the process parent chain and matches against tmux pane PIDs on
+// the configured socket.
+func (t *Tmux) ResolveCurrentSession() (string, error) {
+	out, err := t.run("list-panes", "-a", "-F", "#{pane_pid} #{session_name}")
+	if err != nil {
+		return "", fmt.Errorf("listing panes: %w", err)
+	}
+
+	paneSessions := make(map[int]string)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		parts := strings.SplitN(line, " ", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(parts[0])
+		if err != nil {
+			continue
+		}
+		paneSessions[pid] = parts[1]
+	}
+
+	// Walk up from our PID to PID 1, checking each against pane PIDs
+	pid := os.Getpid()
+	for pid > 1 {
+		if name, ok := paneSessions[pid]; ok {
+			return name, nil
+		}
+		ppid, err := parentPID(pid)
+		if err != nil || ppid == pid {
+			break
+		}
+		pid = ppid
+	}
+
+	return "", fmt.Errorf("no tmux pane ancestor found for pid %d", os.Getpid())
+}
+
+// parentPID returns the parent PID of the given process.
+func parentPID(pid int) (int, error) {
+	data, err := exec.Command("ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(data)))
+}
+
 // SetEnvironment sets an environment variable in the session.
 func (t *Tmux) SetEnvironment(session, key, value string) error {
 	_, err := t.run("set-environment", "-t", session, key, value)
@@ -2259,12 +2406,24 @@ func (t *Tmux) GetEnvironment(session, key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Output format: KEY=value
-	parts := strings.SplitN(out, "=", 2)
-	if len(parts) != 2 {
-		return "", fmt.Errorf("unexpected environment format for %s: %q", key, out)
+	// psmux may return all environment variables instead of just the requested key.
+	// Parse line-by-line and find the matching KEY=value line.
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 && parts[0] == key {
+			return parts[1], nil
+		}
 	}
-	return parts[1], nil
+	// Fallback: if only one line, use it directly (standard tmux behavior)
+	parts := strings.SplitN(strings.TrimSpace(out), "=", 2)
+	if len(parts) == 2 && parts[0] == key {
+		return parts[1], nil
+	}
+	return "", fmt.Errorf("environment variable %s not found in session %s", key, session)
 }
 
 // SetGlobalEnvironment sets an environment variable in the tmux global environment.
@@ -2274,18 +2433,26 @@ func (t *Tmux) SetGlobalEnvironment(key, value string) error {
 	return err
 }
 
+// UnsetGlobalEnvironment removes an environment variable from the tmux global environment.
+func (t *Tmux) UnsetGlobalEnvironment(key string) error {
+	_, err := t.run("set-environment", "-g", "-u", key)
+	return err
+}
+
 // GetGlobalEnvironment gets an environment variable from the tmux global environment.
 func (t *Tmux) GetGlobalEnvironment(key string) (string, error) {
 	out, err := t.run("show-environment", "-g", key)
 	if err != nil {
 		return "", err
 	}
-	// Output format: KEY=value
-	parts := strings.SplitN(out, "=", 2)
-	if len(parts) != 2 {
-		return "", fmt.Errorf("unexpected global environment format for %s: %q", key, out)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 && parts[0] == key {
+			return parts[1], nil
+		}
 	}
-	return parts[1], nil
+	return "", fmt.Errorf("global environment variable %s not found", key)
 }
 
 // GetAllEnvironment returns all environment variables for a session.
@@ -2406,7 +2573,14 @@ func (t *Tmux) IsRuntimeRunning(session string, processNames []string) bool {
 
 	// ZFC: check declared pane identity set at session startup (gt-qmsx).
 	if declaredPane, err := t.GetEnvironment(session, "GT_PANE_ID"); err == nil && declaredPane != "" {
-		return t.checkTargetPaneForRuntime(declaredPane, processNames)
+		if t.checkTargetPaneForRuntime(session, declaredPane, processNames) {
+			return true
+		}
+		// On Windows (psmux), pane IDs like %1 may not be supported by
+		// display-message. Fall through to legacy path instead of returning false.
+		if runtime.GOOS != "windows" {
+			return false
+		}
 	}
 
 	// Legacy fallback: check first window, then scan all panes.
@@ -2423,7 +2597,7 @@ func (t *Tmux) IsRuntimeRunning(session string, processNames []string) bool {
 			continue
 		}
 		cmd, pid := parts[0], parts[1]
-		if matchesPaneRuntime(cmd, pid, processNames) {
+		if t.matchesPaneRuntime(session, cmd, pid, processNames) {
 			return true
 		}
 	}
@@ -2432,13 +2606,13 @@ func (t *Tmux) IsRuntimeRunning(session string, processNames []string) bool {
 
 // checkTargetPaneForRuntime checks if a specific pane (by ID, e.g., "%5") is
 // running a matching process. Used by the ZFC path when GT_PANE_ID is declared.
-func (t *Tmux) checkTargetPaneForRuntime(paneID string, processNames []string) bool {
+func (t *Tmux) checkTargetPaneForRuntime(session, paneID string, processNames []string) bool {
 	cmd, err := t.run("display-message", "-t", paneID, "-p", "#{pane_current_command}")
 	if err != nil {
 		return false // pane doesn't exist
 	}
 	pid, _ := t.run("display-message", "-t", paneID, "-p", "#{pane_pid}")
-	return matchesPaneRuntime(strings.TrimSpace(cmd), strings.TrimSpace(pid), processNames)
+	return t.matchesPaneRuntime(session, strings.TrimSpace(cmd), strings.TrimSpace(pid), processNames)
 }
 
 // checkPaneForRuntime checks if the first window's pane is running a matching process.
@@ -2448,13 +2622,62 @@ func (t *Tmux) checkPaneForRuntime(session string, processNames []string) bool {
 		return false
 	}
 	pid, _ := t.GetPanePID(session)
-	return matchesPaneRuntime(cmd, pid, processNames)
+	return t.matchesPaneRuntime(session, cmd, pid, processNames)
+}
+
+// cursorAgentSessionDeclaresCursor reports whether tmux session env identifies the Cursor
+// runtime (preset "cursor"). Used to disambiguate the generic process name "agent" (Cursor's
+// install script symlinks `agent` to the same binary as cursor-agent) from unrelated binaries
+// named `agent`. The most reliable signal is GT_AGENT=cursor together with GT_PROCESS_NAMES
+// set at session startup (see internal/session/lifecycle.go).
+func cursorAgentSessionDeclaresCursor(t *Tmux, session string) bool {
+	if t == nil || session == "" {
+		return false
+	}
+	agent, err := t.GetEnvironment(session, "GT_AGENT")
+	if err == nil && agent == string(config.AgentCursor) {
+		return true
+	}
+	if names, err := t.GetEnvironment(session, "GT_PROCESS_NAMES"); err == nil && names != "" {
+		for _, n := range strings.Split(names, ",") {
+			if strings.TrimSpace(n) == "cursor-agent" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func withoutProcessName(names []string, drop string) []string {
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if n != drop {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// processNamesForSession returns process names for pane matching, dropping the ambiguous
+// name "agent" unless the session declares the Cursor runtime.
+func processNamesForSession(t *Tmux, session string, processNames []string) []string {
+	if len(processNames) == 0 {
+		return processNames
+	}
+	if cursorAgentSessionDeclaresCursor(t, session) {
+		return processNames
+	}
+	return withoutProcessName(processNames, "agent")
 }
 
 // matchesPaneRuntime checks if a pane with the given command and PID is running a matching process.
-func matchesPaneRuntime(cmd, pid string, processNames []string) bool {
+func (t *Tmux) matchesPaneRuntime(session, cmd, pid string, processNames []string) bool {
+	names := processNamesForSession(t, session, processNames)
+	if len(names) == 0 {
+		return false
+	}
 	// Direct command match
-	for _, name := range processNames {
+	for _, name := range names {
 		if cmd == name {
 			return true
 		}
@@ -2465,15 +2688,15 @@ func matchesPaneRuntime(cmd, pid string, processNames []string) bool {
 	// If pane command is a shell, check descendants
 	for _, shell := range constants.SupportedShells {
 		if cmd == shell {
-			return hasDescendantWithNames(pid, processNames, 0)
+			return hasDescendantWithNames(pid, names, 0)
 		}
 	}
 	// Unrecognized command: check if process itself matches (version-as-argv[0])
-	if processMatchesNames(pid, processNames) {
+	if processMatchesNames(pid, names) {
 		return true
 	}
 	// Finally check descendants as fallback
-	return hasDescendantWithNames(pid, processNames, 0)
+	return hasDescendantWithNames(pid, names, 0)
 }
 
 // IsAgentAlive checks if an agent is running in the session using agent-agnostic detection.
@@ -2919,7 +3142,16 @@ func (t *Tmux) SetDynamicStatus(session string) error {
 
 	// tmux calls this command every status-interval seconds
 	// gt status-line reads env vars and mail to build the status
-	right := fmt.Sprintf(`#(gt status-line --session=%s 2>/dev/null) %%H:%%M`, session)
+	//
+	// On Windows, tmux #() spawns a visible cmd.exe + conhost.exe window on
+	// every invocation, causing rapid screen flashing. Fall back to a static
+	// status until psmux supports CREATE_NO_WINDOW for #() commands.
+	var right string
+	if runtime.GOOS == "windows" {
+		right = `%H:%M`
+	} else {
+		right = fmt.Sprintf(`#(gt status-line --session=%s 2>/dev/null) %%H:%%M`, session)
+	}
 
 	if _, err := t.run("set-option", "-t", session, "status-right-length", "80"); err != nil {
 		return err
@@ -2965,6 +3197,9 @@ func (t *Tmux) ConfigureGasTownSession(session string, theme *Theme, rig, worker
 	}
 	if err := t.SetAgentsBinding(session); err != nil {
 		return fmt.Errorf("setting agents binding: %w", err)
+	}
+	if err := t.SetRigMenuBinding(session); err != nil {
+		return fmt.Errorf("setting rig menu binding: %w", err)
 	}
 	if err := t.SetCycleBindings(session); err != nil {
 		return fmt.Errorf("setting cycle bindings: %w", err)
@@ -3033,6 +3268,14 @@ func (t *Tmux) SetMailClickBinding(session string) error {
 // This is used for "hot reload" of agent sessions - instantly restart in place.
 // The pane parameter should be a pane ID (e.g., "%0") or session:window.pane format.
 func (t *Tmux) RespawnPane(pane, command string) error {
+	if runtime.GOOS == "windows" {
+		// psmux: respawn-pane -k kills the process, then send-keys types the command.
+		if _, err := t.run("respawn-pane", "-k", "-t", pane); err != nil {
+			return err
+		}
+		_, err := t.run("send-keys", "-t", pane, command, "Enter")
+		return err
+	}
 	_, err := t.run("respawn-pane", "-k", "-t", pane, command)
 	return err
 }
@@ -3041,6 +3284,19 @@ func (t *Tmux) RespawnPane(pane, command string) error {
 // in the specified working directory. Use this when the pane's current working
 // directory may have been deleted.
 func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
+	if runtime.GOOS == "windows" {
+		if _, err := t.run("respawn-pane", "-k", "-t", pane); err != nil {
+			return err
+		}
+		// Change directory first if needed, then run command
+		if workDir != "" {
+			cdCmd := fmt.Sprintf("Set-Location %s; %s", psQuoteValue(workDir), command)
+			_, err := t.run("send-keys", "-t", pane, cdCmd, "Enter")
+			return err
+		}
+		_, err := t.run("send-keys", "-t", pane, command, "Enter")
+		return err
+	}
 	args := []string{"respawn-pane", "-k", "-t", pane}
 	if workDir != "" {
 		args = append(args, "-c", workDir)
@@ -3048,6 +3304,11 @@ func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
 	args = append(args, command)
 	_, err := t.run(args...)
 	return err
+}
+
+// psQuoteValue quotes a value for PowerShell single-quoted strings.
+func psQuoteValue(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 // ClearHistory clears the scrollback history buffer for a pane.
@@ -3116,7 +3377,8 @@ func (t *Tmux) isGTBinding(table, key string) bool {
 	}
 	// Unguarded form: direct GT commands set by EnsureBindingsOnSocket.
 	return strings.Contains(output, "gt agents menu") ||
-		strings.Contains(output, "gt feed --window")
+		strings.Contains(output, "gt feed --window") ||
+		strings.Contains(output, "gt rig menu")
 }
 
 // isGTBindingWithClient checks if the given key has a GT binding that includes
@@ -3226,6 +3488,9 @@ var safePrefixRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]{0,19}$`)
 func sessionPrefixPattern() string {
 	seen := map[string]bool{"hq": true, "gt": true} // always include HQ + gastown fallback
 	townRoot := os.Getenv("GT_ROOT")
+	if townRoot == "" {
+		townRoot = os.Getenv("GT_TOWN_ROOT")
+	}
 	if townRoot != "" {
 		for _, p := range config.AllRigPrefixes(townRoot) {
 			if safePrefixRe.MatchString(p) {
@@ -3312,11 +3577,13 @@ func (t *Tmux) SetCycleBindings(session string) error {
 // See: https://github.com/steveyegge/gastown/issues/13
 // See: https://github.com/steveyegge/gastown/issues/1548
 func (t *Tmux) SetFeedBinding(session string) error {
-	// Skip if already configured — preserves user's original fallback from first call
-	if t.isGTBinding("prefix", "a") {
+	pattern := sessionPrefixPattern()
+	// Skip if already configured with the current rig prefix pattern.
+	// Must re-bind if the pattern is stale (e.g., after gt rig add adds a new prefix).
+	if t.isGTBinding("prefix", "a") && t.isGTBindingCurrent("prefix", "a", pattern) {
 		return nil
 	}
-	ifShell := fmt.Sprintf("echo '#{session_name}' | grep -Eq '%s'", sessionPrefixPattern())
+	ifShell := fmt.Sprintf("echo '#{session_name}' | grep -Eq '%s'", pattern)
 	fallback := t.getKeyBinding("prefix", "a")
 	if fallback == "" {
 		// No prior binding — do nothing in non-GT sessions
@@ -3338,11 +3605,13 @@ func (t *Tmux) SetFeedBinding(session string) error {
 // press is silently ignored.
 // See: https://github.com/steveyegge/gastown/issues/1548
 func (t *Tmux) SetAgentsBinding(session string) error {
-	// Skip if already configured — preserves user's original fallback from first call
-	if t.isGTBinding("prefix", "g") {
+	pattern := sessionPrefixPattern()
+	// Skip if already configured with the current rig prefix pattern.
+	// Must re-bind if the pattern is stale (e.g., after gt rig add adds a new prefix).
+	if t.isGTBinding("prefix", "g") && t.isGTBindingCurrent("prefix", "g", pattern) {
 		return nil
 	}
-	ifShell := fmt.Sprintf("echo '#{session_name}' | grep -Eq '%s'", sessionPrefixPattern())
+	ifShell := fmt.Sprintf("echo '#{session_name}' | grep -Eq '%s'", pattern)
 	fallback := t.getKeyBinding("prefix", "g")
 	if fallback == "" {
 		// No prior binding — do nothing in non-GT sessions
@@ -3351,6 +3620,25 @@ func (t *Tmux) SetAgentsBinding(session string) error {
 	_, err := t.run("bind-key", "-T", "prefix", "g",
 		"if-shell", ifShell,
 		"run-shell 'gt agents menu'",
+		fallback)
+	return err
+}
+
+// SetRigMenuBinding configures C-b r to open the rig menu popup.
+// This runs `gt rig menu` which displays a tmux display-menu with all rigs
+// and per-rig actions (start, stop, park, etc.).
+func (t *Tmux) SetRigMenuBinding(session string) error {
+	if t.isGTBinding("prefix", "r") {
+		return nil
+	}
+	ifShell := fmt.Sprintf("echo '#{session_name}' | grep -Eq '%s'", sessionPrefixPattern())
+	fallback := t.getKeyBinding("prefix", "r")
+	if fallback == "" {
+		fallback = ":"
+	}
+	_, err := t.run("bind-key", "-T", "prefix", "r",
+		"if-shell", ifShell,
+		"run-shell 'gt rig menu'",
 		fallback)
 	return err
 }
@@ -3417,6 +3705,25 @@ func EnsureBindingsOnSocket(socket, townSocket string) error {
 			_, _ = t.run("bind-key", "-T", "prefix", "a",
 				"if-shell", ifShell,
 				"run-shell '"+feedCmd+"'",
+				fallback)
+		}
+	}
+
+	// Rig menu binding (prefix + r)
+	rigMenuCmd := "gt rig menu"
+	if townSocket != "" {
+		rigMenuCmd = fmt.Sprintf("GT_TOWN_SOCKET=%s gt rig menu", townSocket)
+	}
+	if !t.isGTBinding("prefix", "r") {
+		ifShell := fmt.Sprintf("echo '#{session_name}' | grep -Eq '%s'", sessionPrefixPattern())
+		fallback := t.getKeyBinding("prefix", "r")
+		if fallback == "" || fallback == ":" {
+			_, _ = t.run("bind-key", "-T", "prefix", "r",
+				"run-shell", rigMenuCmd)
+		} else {
+			_, _ = t.run("bind-key", "-T", "prefix", "r",
+				"if-shell", ifShell,
+				"run-shell '"+rigMenuCmd+"'",
 				fallback)
 		}
 	}
